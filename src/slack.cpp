@@ -30,8 +30,19 @@ nlohmann::json Client::call(const std::string& method,
   try {
     j = nlohmann::json::parse(resp.body);
   } catch (const std::exception& e) {
-    throw ApiError("bad_response", std::string("could not parse response from ") +
-                                       method + ": " + e.what());
+    // A Chrome session is device-bound: it also needs a short-lived `dbd`
+    // cookie that only Chrome can renew. Without it Slack answers 403 with an
+    // empty body instead of ok:false, so this is where that failure lands.
+    if (resp.status == 401 || resp.status == 403) {
+      throw ApiError("invalid_auth",
+                     method + ": Slack answered HTTP " + std::to_string(resp.status) +
+                         " and refused the session. If you copied SLACK_CTOKEN and "
+                         "SLACK_DTOKEN from Chrome, copy them from Firefox instead: "
+                         "Chrome binds Slack sessions to the device, and slkx "
+                         "cannot renew that binding.");
+    }
+    throw ApiError("bad_response", method + ": could not parse the response (HTTP " +
+                                       std::to_string(resp.status) + "): " + e.what());
   }
 
   if (!j.value("ok", false)) {

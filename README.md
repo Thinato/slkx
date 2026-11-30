@@ -56,7 +56,9 @@ slkx auth status
 slkx channels --refresh        # builds the name -> id cache
 ```
 
-Both values come from a signed-in `app.slack.com` tab in your browser:
+Both values come from a signed-in `app.slack.com` tab in Firefox. Not Chrome:
+Chrome binds Slack sessions to the device with a short-lived `dbd` cookie that
+only Chrome can renew, so values copied from it get `HTTP 403` from Slack.
 
 | value | where |
 | --- | --- |
