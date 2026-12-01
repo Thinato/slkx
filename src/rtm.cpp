@@ -35,9 +35,9 @@ void stream(slack::Client& client, const FrameFn& on_frame, const std::atomic<bo
     ws.setUrl(url);
 
     ix::WebSocketHttpHeaders headers;
-    headers["Cookie"] = "d=" + client.cookie();
+    headers["Cookie"] = client.cookie();
     headers["Origin"] = kOrigin;
-    headers["User-Agent"] = kUserAgent;
+    headers["User-Agent"] = client.user_agent().empty() ? kUserAgent : client.user_agent();
     ws.setExtraHeaders(headers);
 
     // IXWebSocket's own reconnect would retry this same, by then expired, URL.

@@ -53,17 +53,15 @@ std::string url_encode(CURL* h, const std::string& s) {
 // Deliberately no Referer: the real web client sends none on /api/ calls, and
 // slk measured that adding one made their traffic separable from it.
 //
-// The User-Agent and Origin live in browser.hpp: src/rtm.cpp sends the same
-// pair on the WebSocket handshake.
+// The User-Agent, its client hints and the Origin come from browser.hpp:
+// src/rtm.cpp sends the same identity on the WebSocket handshake.
 constexpr const char* kBrowserHeaders[] = {
     "Accept: */*",
     "Accept-Language: en-US,en;q=0.9",
     "Sec-Fetch-Site: same-site",
     "Sec-Fetch-Mode: cors",
     "Sec-Fetch-Dest: empty",
-    R"(Sec-Ch-Ua: "Chromium";v="150", "Not:A-Brand";v="24", "Google Chrome";v="150")",
     "Sec-Ch-Ua-Mobile: ?0",
-    R"(Sec-Ch-Ua-Platform: "macOS")",
     "Cache-Control: no-cache",
     "Pragma: no-cache",
     "Priority: u=1, i",
@@ -76,25 +74,27 @@ void global_cleanup() { curl_global_cleanup(); }
 
 namespace {
 
-// Everything but the verb: browser headers, the d cookie, body capture and the
-// redirect guard. Both verbs come through here so the guard cannot be dropped
+// Everything but the verb: browser headers, the session cookies, body capture
+// and the redirect guard. Both verbs come through here so the guard cannot be dropped
 // from one of them. Takes ownership of `headers`.
 Response perform(CURL* h, const std::string& url, struct curl_slist* headers,
-                 const std::string& cookie) {
+                 const std::string& cookie, const std::string& user_agent) {
   for (const char* hdr : kBrowserHeaders) headers = curl_slist_append(headers, hdr);
-  const std::string ua = std::string("User-Agent: ") + kUserAgent;
+  const std::string agent = user_agent.empty() ? kUserAgent : user_agent;
+  for (const auto& hint : client_hint_headers(agent)) {
+    headers = curl_slist_append(headers, hint.c_str());
+  }
+  const std::string ua = "User-Agent: " + agent;
   const std::string origin = std::string("Origin: ") + kOrigin;
   headers = curl_slist_append(headers, ua.c_str());
   headers = curl_slist_append(headers, origin.c_str());
 
-  // The xoxd value is already percent-encoded; url_encode here would double
-  // encode it and Slack would answer invalid_auth.
-  const std::string cookie_header = "d=" + cookie;
-
   Response resp;
   curl_easy_setopt(h, CURLOPT_URL, url.c_str());
   curl_easy_setopt(h, CURLOPT_HTTPHEADER, headers);
-  if (!cookie.empty()) curl_easy_setopt(h, CURLOPT_COOKIE, cookie_header.c_str());
+  // Verbatim: the xoxd value is already percent-encoded; url_encode here would
+  // double encode it and Slack would answer invalid_auth.
+  if (!cookie.empty()) curl_easy_setopt(h, CURLOPT_COOKIE, cookie.c_str());
   curl_easy_setopt(h, CURLOPT_WRITEFUNCTION, write_body);
   curl_easy_setopt(h, CURLOPT_WRITEDATA, &resp.body);
   curl_easy_setopt(h, CURLOPT_HEADERFUNCTION, read_header);
@@ -117,7 +117,7 @@ Response perform(CURL* h, const std::string& url, struct curl_slist* headers,
 
 Response post_form(const std::string& url,
                    const std::map<std::string, std::string>& form,
-                   const std::string& cookie) {
+                   const std::string& cookie, const std::string& user_agent) {
   CurlHandle handle(curl_easy_init());
   if (!handle) throw TransportError("curl_easy_init failed");
   CURL* h = handle.get();
@@ -133,10 +133,11 @@ Response post_form(const std::string& url,
   curl_easy_setopt(h, CURLOPT_TIMEOUT, 30L);
   return perform(h, url,
                  curl_slist_append(nullptr, "Content-Type: application/x-www-form-urlencoded; charset=utf-8"),
-                 cookie);
+                 cookie, user_agent);
 }
 
-Response get(const std::string& url, const std::string& cookie) {
+Response get(const std::string& url, const std::string& cookie,
+             const std::string& user_agent) {
   CurlHandle handle(curl_easy_init());
   if (!handle) throw TransportError("curl_easy_init failed");
   CURL* h = handle.get();
@@ -145,7 +146,7 @@ Response get(const std::string& url, const std::string& cookie) {
   // the transfer stalls below 1 KB/s for 30s.
   curl_easy_setopt(h, CURLOPT_LOW_SPEED_LIMIT, 1024L);
   curl_easy_setopt(h, CURLOPT_LOW_SPEED_TIME, 30L);
-  return perform(h, url, nullptr, cookie);
+  return perform(h, url, nullptr, cookie, user_agent);
 }
 
 }  // namespace slk::http

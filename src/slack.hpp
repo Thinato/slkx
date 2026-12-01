@@ -1,7 +1,9 @@
 #pragma once
 #include <nlohmann/json.hpp>
 
+#include <functional>
 #include <map>
+#include <optional>
 #include <stdexcept>
 #include <string>
 
@@ -16,15 +18,27 @@ public:
   std::string code;
 };
 
+struct Credentials {
+  std::string token;       // xoxc-...
+  std::string cookie;      // the whole Cookie header: "d=xoxd-..." [+ "; dbd=..."]
+  std::string user_agent;  // empty: browser.hpp's fallback
+  std::string base_url;    // https://acme.slack.com; empty: https://slack.com
+};
+
 class Client {
 public:
-  // token is the xoxc web-client token, cookie the raw xoxd `d` cookie value.
-  Client(std::string token, std::string cookie)
-      : token_(std::move(token)), cookie_(std::move(cookie)) {}
+  explicit Client(Credentials c) : creds_(std::move(c)) {}
 
-  // POSTs to https://slack.com/api/<method>. Throws ApiError on ok:false.
+  // POSTs to <base_url>/api/<method>. Throws ApiError on ok:false.
   nlohmann::json call(const std::string& method,
                       const std::map<std::string, std::string>& params = {});
+
+  // Called when Slack rejects the session; returns fresh credentials and the
+  // call is retried once, or nullopt to let the rejection stand (and stop
+  // asking). `slkx auth login` sessions renew themselves through Chrome this
+  // way.
+  using Refresher = std::function<std::optional<Credentials>()>;
+  void set_refresher(Refresher r) { refresher_ = std::move(r); }
 
   // Follows response_metadata.next_cursor, concatenating `collection`.
   // `page_limit` caps pages so a typo cannot walk a 10k-channel workspace.
@@ -33,12 +47,17 @@ public:
                           const std::string& collection,
                           int page_limit = 10);
 
-  // The WebSocket handshake in src/rtm.cpp needs the same session cookie.
-  const std::string& cookie() const { return cookie_; }
+  // The WebSocket handshake (src/rtm.cpp) and file downloads present the same
+  // session.
+  const std::string& cookie() const { return creds_.cookie; }
+  const std::string& user_agent() const { return creds_.user_agent; }
 
 private:
-  std::string token_;
-  std::string cookie_;
+  nlohmann::json call_once(const std::string& method,
+                           const std::map<std::string, std::string>& params);
+
+  Credentials creds_;
+  Refresher refresher_;
 };
 
 }  // namespace slk::slack
