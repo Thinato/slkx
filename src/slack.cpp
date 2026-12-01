@@ -4,19 +4,48 @@
 
 namespace slk::slack {
 namespace {
-// ponytail: Enterprise Grid needs the host from auth.test's "url" field; add
-// that when a grid workspace shows up.
-constexpr const char* kBase = "https://slack.com/api/";
+// Copied credentials have no workspace URL. A session from `slkx auth login`
+// talks to its workspace host, where Chrome scopes the `dbd` cookie; that also
+// covers Enterprise Grid.
+constexpr const char* kDefaultBase = "https://slack.com";
 }
 
 nlohmann::json Client::call(const std::string& method,
                             const std::map<std::string, std::string>& params) {
+  try {
+    return call_once(method, params);
+  } catch (const ApiError& e) {
+    if (!refresher_ || (e.code != "invalid_auth" && e.code != "not_authed")) throw;
+    auto fresh = refresher_();
+    // A failed renewal will not do better on the next call: stop trying, so a
+    // broken setup does not launch Chrome once per request. A successful one
+    // stays armed -- keepalive outlives many 30-minute `dbd` lifetimes.
+    if (!fresh) {
+      refresher_ = nullptr;
+      throw;
+    }
+    creds_ = std::move(*fresh);
+  }
+  // Not call(): fresh credentials Slack still refuses end here, no loop. They
+  // also disarm the refresher, or a caller that swallows errors per item
+  // (`notifications`) would launch Chrome once per item.
+  try {
+    return call_once(method, params);
+  } catch (const ApiError& e) {
+    if (e.code == "invalid_auth" || e.code == "not_authed") refresher_ = nullptr;
+    throw;
+  }
+}
+
+nlohmann::json Client::call_once(const std::string& method,
+                                 const std::map<std::string, std::string>& params) {
   // The web client puts the token in the body, never in an Authorization
   // header: a bearer header alongside browser-shaped headers is a contradictory
   // signature that trips Slack's anomaly detection.
   auto p = params;
-  p["token"] = token_;
-  auto resp = http::post_form(kBase + method, p, cookie_);
+  p["token"] = creds_.token;
+  const std::string base = creds_.base_url.empty() ? kDefaultBase : creds_.base_url;
+  auto resp = http::post_form(base + "/api/" + method, p, creds_.cookie, creds_.user_agent);
 
   // Not retrying here on purpose. When you do want backoff, this is the only
   // place that needs to change: sleep resp.retry_after seconds and re-issue.
@@ -36,10 +65,9 @@ nlohmann::json Client::call(const std::string& method,
     if (resp.status == 401 || resp.status == 403) {
       throw ApiError("invalid_auth",
                      method + ": Slack answered HTTP " + std::to_string(resp.status) +
-                         " and refused the session. If you copied SLACK_CTOKEN and "
-                         "SLACK_DTOKEN from Chrome, copy them from Firefox instead: "
-                         "Chrome binds Slack sessions to the device, and slkx "
-                         "cannot renew that binding.");
+                         " and refused the session. Sign in with `slkx auth login`: "
+                         "Chrome binds Slack sessions to the device, so values "
+                         "copied from its DevTools are refused.");
     }
     throw ApiError("bad_response", method + ": could not parse the response (HTTP " +
                                        std::to_string(resp.status) + "): " + e.what());
@@ -49,10 +77,9 @@ nlohmann::json Client::call(const std::string& method,
     std::string code = j.value("error", "unknown_error");
     if (code == "invalid_auth" || code == "not_authed") {
       throw ApiError(code, method +
-                               ": Slack rejected the session. The xoxc token or "
-                               "d cookie has rotated -- re-copy both from the "
-                               "Slack web client and update SLACK_CTOKEN / "
-                               "SLACK_DTOKEN.");
+                               ": Slack rejected the session. Sign in again with "
+                               "`slkx auth login`, or re-copy SLACK_CTOKEN and "
+                               "SLACK_DTOKEN from the Slack web client.");
     }
     std::string detail = method + ": " + code;
     if (j.contains("needed")) detail += " (needs scope: " + j["needed"].get<std::string>() + ")";

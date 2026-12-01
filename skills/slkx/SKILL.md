@@ -18,9 +18,9 @@ curl --proto '=https' --tlsv1.2 -sSf \
   https://raw.githubusercontent.com/Thinato/slkx/main/install.sh | sh
 ```
 
-It also needs the user's Slack session (`SLACK_CTOKEN` and `SLACK_DTOKEN`),
-which only they can copy from their browser: point them to
-https://github.com/Thinato/slkx#setup.
+It also needs the user's Slack session. Ask them to run `slkx auth login`
+themselves: it opens Chrome for them to sign in, which only they can do. Point
+them to https://github.com/Thinato/slkx#setup if they have no Chrome.
 
 ## Ask before anything other people see
 
@@ -51,6 +51,6 @@ run that first.
 | 0 | ok | |
 | 1 | other error (bad channel, spent button, ...) | read stderr |
 | 2 | usage error | check `slkx --help` |
-| 3 | Slack rejected the call; `invalid_auth` means the session expired | the user must re-copy `SLACK_CTOKEN` and `SLACK_DTOKEN` from their browser; you cannot fix it |
+| 3 | Slack rejected the call; `invalid_auth` means the session expired | a session from `slkx auth login` has already tried to renew itself, so the user must run `slkx auth login` again (or re-copy their tokens); you cannot fix it |
 | 4 | rate limited | wait, then retry once |
 | 5 | network error | retry once |

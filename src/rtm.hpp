@@ -1,8 +1,9 @@
 #pragma once
 // Slack's real-time socket.
 //
-// rtm.connect hands back a wss:// URL, and the handshake MUST carry the `d`
-// session cookie: without it Slack completes the upgrade, then sends
+// rtm.connect hands back a wss:// URL, and the handshake MUST carry the session
+// cookies (`d`, plus `dbd` for a Chrome session): without them Slack completes
+// the upgrade, then sends
 // {"type":"error","error":{"msg":"invalid_auth","code":401}} and closes. That
 // failure looks exactly like "RTM is dead for user tokens" -- it is not.
 

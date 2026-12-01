@@ -14,9 +14,12 @@ void usage() {
 usage: slkx <command> [options]
 
 commands
+  auth login [--team NAME] [--headless]
+                                 sign in to Slack in slkx's own Chrome profile
+                                 and store that session; it renews itself
   auth status                    show who the stored token belongs to
   auth set --token xoxc-... --cookie xoxd-...
-                                 store a session for the current profile
+                                 store a session copied by hand
 
   send --channel C --message M   post a message (reads stdin if --message absent)
   send --thread <permalink|ts>   reply in a thread (--channel only for a bare ts)

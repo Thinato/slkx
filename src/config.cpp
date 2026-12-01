@@ -2,6 +2,8 @@
 
 #include <nlohmann/json.hpp>
 
+#include "chrome_login.hpp"
+
 #include <cstdlib>
 #include <fstream>
 #include <stdexcept>
@@ -49,25 +51,56 @@ std::string resolve_profile_name(const std::string& flag_value) {
   return "default";
 }
 
-Profile load_profile(const std::string& name, const std::string& token_override,
-                     const std::string& cookie_override) {
+Profile read_profile_file(const std::string& name) {
   Profile p;
   p.name = name;
 
   const auto path = profile_path(name);
   if (std::filesystem::exists(path)) {
     std::ifstream in(path);
-    nlohmann::json j;
-    in >> j;
-    p.token = j.value("token", "");
-    p.cookie = j.value("cookie", "");
-    p.team = j.value("team", "");
+    // An unreadable file counts as no profile: load_profile then names the
+    // missing credentials, and `auth login` can write a fresh one over it.
+    const auto j = nlohmann::json::parse(in, nullptr, false);
+    if (!j.is_object()) return p;
+    // detail::str: a field of the wrong type reads as missing instead of
+    // throwing, so a damaged file never blocks `auth login` from replacing it.
+    using chrome::detail::str;
+    p.token = str(j, "token");
+    p.cookie = str(j, "cookie");
+    p.team = str(j, "team");
+    p.dbd = str(j, "dbd");
+    p.dbd_expires = chrome::detail::num(j, "dbd_expires");
+    p.user_agent = chrome::safe_user_agent(str(j, "user_agent"));
+    // Re-checked on load: this host receives the session cookies.
+    p.url = chrome::team_origin(str(j, "url"));
+    p.team_id = str(j, "team_id");
+    p.browser = j.contains("browser") && j["browser"].is_boolean() && j["browser"].get<bool>();
   }
+  return p;
+}
 
-  if (const auto e = env("SLACK_CTOKEN"); !e.empty()) p.token = e;
-  if (const auto e = env("SLACK_DTOKEN"); !e.empty()) p.cookie = e;
-  if (!token_override.empty()) p.token = token_override;
-  if (!cookie_override.empty()) p.cookie = cookie_override;
+Profile load_profile(const std::string& name, const std::string& token_override,
+                     const std::string& cookie_override) {
+  Profile p = read_profile_file(name);
+
+  bool overridden = false;
+  auto take = [&](std::string& field, const std::string& value) {
+    if (value.empty()) return;
+    field = value;
+    overridden = true;
+  };
+  take(p.token, env("SLACK_CTOKEN"));
+  take(p.cookie, env("SLACK_DTOKEN"));
+  take(p.token, token_override);
+  take(p.cookie, cookie_override);
+  if (overridden) {
+    p.dbd.clear();
+    p.dbd_expires = 0;
+    p.user_agent.clear();
+    p.url.clear();
+    p.browser = false;
+  }
+  p.refreshable = p.browser && !p.team_id.empty();
 
   std::string missing;
   if (p.token.empty()) missing = "SLACK_CTOKEN";
@@ -75,8 +108,8 @@ Profile load_profile(const std::string& name, const std::string& token_override,
   if (!missing.empty()) {
     throw std::runtime_error(
         "no Slack session for profile '" + name + "': missing " + missing +
-        ".\nExport SLACK_CTOKEN (xoxc-...) and SLACK_DTOKEN "
-        "(xoxd-...), or run:\n  slkx auth set --token xoxc-... --cookie xoxd-...");
+        ".\nSign in through Chrome with:\n  slkx auth login\n"
+        "or export SLACK_CTOKEN (xoxc-...) and SLACK_DTOKEN (xoxd-...).");
   }
   return p;
 }
@@ -89,15 +122,30 @@ void save_profile(const Profile& p) {
   j["token"] = p.token;
   j["cookie"] = p.cookie;
   j["team"] = p.team;
-
-  {
-    std::ofstream out(path, std::ios::trunc);
-    out << j.dump(2) << "\n";
+  if (p.browser) {
+    j["dbd"] = p.dbd;
+    j["dbd_expires"] = p.dbd_expires;
+    j["user_agent"] = p.user_agent;
+    j["url"] = p.url;
+    j["team_id"] = p.team_id;
+    j["browser"] = true;
   }
 
+  // Written aside, 0600 before the secrets go in, then renamed over the old
+  // file: a concurrent reader (a renewal in another slkx) sees the old
+  // profile or the new one, never half of one.
+  auto tmp = path;
+  tmp += ".tmp";
+  { std::ofstream touch(tmp, std::ios::trunc); }
 #if !defined(_WIN32)
-  ::chmod(path.c_str(), S_IRUSR | S_IWUSR);
+  ::chmod(tmp.c_str(), S_IRUSR | S_IWUSR);
 #endif
+  {
+    std::ofstream out(tmp, std::ios::trunc);
+    out << j.dump(2) << "\n";
+    if (!out.flush()) throw std::runtime_error("could not write " + tmp.string());
+  }
+  std::filesystem::rename(tmp, path);
 }
 
 }  // namespace slk

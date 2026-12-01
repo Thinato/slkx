@@ -3,11 +3,13 @@
 #include <nlohmann/json.hpp>
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <ctime>
 #include <fstream>
 #include <iostream>
 #include <csignal>
+#include <cstdlib>
 #include <filesystem>
 #include <optional>
 #include <sstream>
@@ -16,6 +18,7 @@
 
 #include "config.hpp"
 #include "block_action.hpp"
+#include "chrome.hpp"
 #include "filename.hpp"
 #include "http.hpp"
 #include "message_ref.hpp"
@@ -26,6 +29,100 @@
 namespace slk::commands {
 namespace {
 
+// Signal handlers must be captureless, so the flag lives here. Set by SIGINT /
+// SIGTERM in the long-running commands and in `auth login`.
+std::atomic<bool> g_stop{false};
+
+slack::Credentials credentials_for(const Profile& p) {
+  return {p.token, chrome::cookie_header(p.cookie, p.dbd), p.user_agent, p.url};
+}
+
+// Takes `team`'s session out of a capture into `p`. False when Chrome holds
+// no `d` cookie for that workspace.
+bool adopt(Profile& p, const chrome::Team& team, const chrome::Capture& cap,
+           const std::string& user_agent) {
+  const auto c = chrome::pick_cookies(cap.cookies, team.origin);
+  if (c.d.empty()) return false;
+  p.token = team.token;
+  p.cookie = c.d;
+  p.dbd = c.dbd;
+  p.dbd_expires = c.dbd_expires;
+  p.url = team.origin;
+  p.team_id = team.id;
+  p.user_agent = user_agent;
+  p.browser = true;
+  return true;
+}
+
+// SIGINT / SIGTERM set g_stop while this is alive, and the previous handlers
+// come back afterwards. A renewal runs inside ordinary commands, which must
+// keep dying on Ctrl-C once it is over.
+class CatchStop {
+public:
+  CatchStop()
+      : int_(std::signal(SIGINT, [](int) { g_stop = true; })),
+        term_(std::signal(SIGTERM, [](int) { g_stop = true; })) {}
+  ~CatchStop() {
+    std::signal(SIGINT, int_);
+    std::signal(SIGTERM, term_);
+  }
+  CatchStop(const CatchStop&) = delete;
+  CatchStop& operator=(const CatchStop&) = delete;
+
+private:
+  void (*int_)(int);
+  void (*term_)(int);
+};
+
+// Renews a session captured by `slkx auth login`: headless Chrome reloads
+// Slack in slkx's profile, which also renews the device-bound `dbd`, and the
+// fresh values replace the stored ones. Called by slack::Client when Slack
+// refuses the session.
+std::optional<slack::Credentials> renew(Profile& p) {
+  std::cerr << "slkx: Slack refused the session; renewing it through Chrome...\n";
+  try {
+    const chrome::ProfileLock lock;
+    // Another slkx may have renewed it while this one waited for the lock --
+    // or long ago, in which case that session has gone stale as well and
+    // Chrome has to renew it again.
+    const Profile disk = read_profile_file(p.name);
+    const bool disk_fresh = chrome::dbd_ready({disk.cookie, disk.dbd, disk.dbd_expires},
+                                              !disk.dbd.empty(),
+                                              static_cast<double>(std::time(nullptr)));
+    if (disk.browser && disk.team_id == p.team_id && disk_fresh &&
+        (disk.cookie != p.cookie || disk.dbd != p.dbd || disk.token != p.token)) {
+      p.token = disk.token;
+      p.cookie = disk.cookie;
+      p.dbd = disk.dbd;
+      p.dbd_expires = disk.dbd_expires;
+      p.url = disk.url;
+      std::cerr << "slkx: picked up the session another slkx just renewed\n";
+      return credentials_for(p);
+    }
+
+    chrome::Options opts;
+    opts.headless = true;
+    opts.timeout_seconds = 30;
+    opts.user_agent = p.user_agent;
+    opts.renew_origin = p.url;
+    opts.expect_dbd = !p.dbd.empty();
+    const CatchStop catch_stop;
+    const auto cap = chrome::capture(opts, g_stop);
+    for (const auto& team : cap.teams) {
+      if (team.id != p.team_id) continue;
+      if (!adopt(p, team, cap, p.user_agent.empty() ? cap.user_agent : p.user_agent)) break;
+      save_profile(p);
+      std::cerr << "slkx: session renewed\n";
+      return credentials_for(p);
+    }
+    std::cerr << "slkx: slkx's Chrome profile has no session for this workspace. "
+                 "Run: slkx auth login\n";
+  } catch (const std::exception& e) {
+    std::cerr << "slkx: could not renew the session: " << e.what() << "\n";
+  }
+  return std::nullopt;
+}
+
 // Resolver holds a reference to the Client, so Session owns both and must not
 // be copied or moved: member declaration order guarantees `client` outlives the
 // reference inside `resolver`.
@@ -35,8 +132,10 @@ public:
       : profile(load_profile(resolve_profile_name(args.value_or("workspace", "")),
                              args.value_or("token", ""),
                              args.value_or("cookie", ""))),
-        client(profile.token, profile.cookie),
-        resolver(client, profile.name) {}
+        client(credentials_for(profile)),
+        resolver(client, profile.name) {
+    if (profile.refreshable) client.set_refresher([this] { return renew(profile); });
+  }
 
   Session(const Session&) = delete;
   Session& operator=(const Session&) = delete;
@@ -118,7 +217,7 @@ int auth(const Args& args) {
       std::cerr << "usage: slkx auth set --token xoxc-... --cookie xoxd-...\n";
       return 2;
     }
-    slack::Client probe(*token, *cookie);
+    slack::Client probe({*token, chrome::cookie_header(*cookie, ""), "", ""});
     auto who = probe.call("auth.test");
     Profile p;
     p.name = name;
@@ -129,6 +228,79 @@ int auth(const Args& args) {
     std::cout << "saved profile '" << name << "' for " << p.team << " as "
               << who.value("user", "?") << "\n";
     std::cout << profile_path(name).string() << "\n";
+    return 0;
+  }
+
+  if (sub == "login") {
+    chrome::Options opts;
+    opts.headless = args.has("headless");
+    // Without a window nobody can sign in, so headless only waits for a
+    // session the profile already has.
+    const long wait = args.number_or("timeout", opts.headless ? 30L : 300L);
+    opts.timeout_seconds = static_cast<int>(std::clamp(wait, 5L, 3600L));
+    // A re-login keeps the browser identity Slack already knows the session
+    // by, and waits for that workspace's `dbd` like a renewal does.
+    const auto team_flag = args.value("team");
+    const Profile stored = read_profile_file(name);
+    if (stored.browser) {
+      opts.user_agent = stored.user_agent;
+      // Only when re-logging into the same workspace; another one has no
+      // stale `dbd` to wait for.
+      const std::string host = stored.url.substr(stored.url.find("://") + 3);
+      if (!team_flag || *team_flag == stored.team_id || *team_flag == stored.team ||
+          host.rfind(*team_flag + ".", 0) == 0) {
+        opts.renew_origin = stored.url;
+        opts.expect_dbd = !stored.dbd.empty();
+      }
+    }
+
+    // The lock first: Ctrl-C keeps its default meaning while this waits.
+    const chrome::ProfileLock lock;
+    const CatchStop catch_stop;
+    if (!opts.headless) {
+      std::cerr << "Opening Chrome with slkx's own profile. Sign in to Slack there; "
+                   "slkx carries on by itself once you are in.\n";
+    }
+    const auto cap = chrome::capture(opts, g_stop);
+
+    // A workspace by id, name, or the first label of its host ("acme").
+    std::vector<chrome::Team> picks;
+    for (const auto& t : cap.teams) {
+      const std::string host = t.origin.substr(t.origin.find("://") + 3);
+      if (!team_flag || t.id == *team_flag || t.name == *team_flag ||
+          host.rfind(*team_flag + ".", 0) == 0) {
+        picks.push_back(t);
+      }
+    }
+    if (picks.size() != 1) {
+      std::cerr << (picks.empty() ? "no signed-in workspace matches --team"
+                                  : "signed in to several workspaces; pick one with --team")
+                << ":\n";
+      for (const auto& t : cap.teams) {
+        const std::string host = t.origin.substr(t.origin.find("://") + 3);
+        std::cerr << "  " << host.substr(0, host.find('.')) << "\t" << t.name << " (" << t.id << ")\n";
+      }
+      std::cerr << "The Chrome profile stays signed in, so this is quick:\n"
+                   "  slkx auth login --headless --team NAME\n";
+      return 2;
+    }
+
+    Profile p;
+    p.name = name;
+    if (!adopt(p, picks.front(), cap, opts.user_agent.empty() ? cap.user_agent : opts.user_agent)) {
+      throw std::runtime_error("Chrome holds no session cookie for " + picks.front().origin);
+    }
+    slack::Client probe(credentials_for(p));
+    auto who = probe.call("auth.test");
+    p.team = who.value("team", "");
+    save_profile(p);
+    std::cout << "saved profile '" << name << "' for " << p.team << " as "
+              << who.value("user", "?") << ". It renews itself through Chrome when "
+              << "Slack refuses it.\n";
+    if (std::getenv("SLACK_CTOKEN") || std::getenv("SLACK_DTOKEN")) {
+      std::cerr << "warning: SLACK_CTOKEN / SLACK_DTOKEN are set and take precedence over "
+                   "this profile. Unset them, and remove them from your shell rc, to use it.\n";
+    }
     return 0;
   }
 
@@ -145,7 +317,11 @@ int auth(const Args& args) {
     std::cout << "profile:   " << s.profile.name << "\n"
               << "workspace: " << who.value("team", "?") << "\n"
               << "user:      " << who.value("user", "?") << " ("
-              << who.value("user_id", "?") << ")\n";
+              << who.value("user_id", "?") << ")\n"
+              << "session:   "
+              << (s.profile.refreshable ? "from slkx's Chrome profile, renews itself"
+                                        : "copied by hand")
+              << "\n";
   }
   return 0;
 }
@@ -470,7 +646,7 @@ int files(const Args& args) {
       continue;
     }
 
-    const auto resp = http::get(url, s.client.cookie());
+    const auto resp = http::get(url, s.client.cookie(), s.client.user_agent());
     if (resp.status != 200) {
       // Whatever was saved before this file is on disk; say so in --json too,
       // since text mode already printed those paths as it went.
@@ -719,11 +895,6 @@ int click(const Args& args) {
   }
   return 0;
 }
-
-namespace {
-// Signal handlers must be captureless, so the flag lives here.
-std::atomic<bool> g_stop{false};
-}  // namespace
 
 // A filter, not a display: every frame Slack sends goes to stdout verbatim, one
 // per line. Interpretation belongs to whatever consumes the stream.

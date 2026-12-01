@@ -46,36 +46,52 @@ system if installed, otherwise fetched at configure time.
 
 ## Setup
 
-slkx authenticates as *you*, with the same credentials your Slack web client
-uses -- there is no Slack app to create and no scopes to request.
+slkx authenticates as *you*, with the same session your Slack web client uses
+-- there is no Slack app to create and no scopes to request.
 
 ```sh
-export SLACK_CTOKEN=xoxc-...   # web-client token
-export SLACK_DTOKEN=xoxd-...   # session cookie
+slkx auth login                # opens Chrome; sign in to Slack there
 slkx auth status
 slkx channels --refresh        # builds the name -> id cache
 ```
 
-Both values come from a signed-in `app.slack.com` tab in Firefox. Not Chrome:
-Chrome binds Slack sessions to the device with a short-lived `dbd` cookie that
-only Chrome can renew, so values copied from it get `HTTP 403` from Slack.
+`auth login` opens Chrome (or Edge, Chromium, Brave; `SLKX_BROWSER` picks
+another) with a profile of slkx's own in `~/.config/slkx/chrome-profile`. You
+sign in to Slack there once; slkx reads the token and cookies back out over
+Chrome's DevTools protocol and closes the window. Signed into several
+workspaces? It lists them; pick one with `--team NAME`, or store each under its
+own profile with `slkx --workspace NAME auth login --team NAME`.
+
+Why the detour through Chrome: Chrome binds a Slack session to the device with
+a short-lived `dbd` cookie that only Chrome can renew, so a session copied out
+of its DevTools is refused within minutes. A session from `auth login` renews
+itself: when Slack refuses it, slkx reloads Slack in headless Chrome, takes the
+fresh cookies and retries the call, without a window. `slkx auth login
+--headless` does the same by hand.
+
+### Copying the values by hand
+
+Without Chrome, copy the session out of a signed-in `app.slack.com` tab in
+Firefox or Safari instead (not Chrome, for the reason above):
 
 | value | where |
 | --- | --- |
 | `SLACK_CTOKEN` | DevTools > Application > Local Storage > `localConfig_v2`, then `teams.<team id>.token` |
 | `SLACK_DTOKEN` | DevTools > Application > Cookies > `.slack.com` > `d` (copy the value verbatim, it is already percent-encoded) |
 
-Precedence, per credential: `--token`/`--cookie` > `SLACK_CTOKEN`/`SLACK_DTOKEN`
-> `~/.config/slkx/<profile>.json`. To pin a pair to a named workspace instead of
-the environment:
-
 ```sh
+export SLACK_CTOKEN=xoxc-...   # web-client token
+export SLACK_DTOKEN=xoxd-...   # session cookie
+# or store them in the profile instead of the environment:
 slkx --workspace clientco auth set --token xoxc-... --cookie xoxd-...
 ```
 
-Optional: Slack expires a session that sits unused, after which you re-copy
-both values. If you use slkx only now and then, leave a keepalive running in
-the background (details in [Keeping the session alive](#keeping-the-session-alive)):
+Precedence, per credential: `--token`/`--cookie` > `SLACK_CTOKEN`/`SLACK_DTOKEN`
+> `~/.config/slkx/<profile>.json`. Either variable being set overrides a
+session from `auth login`, so unset them once you switch.
+
+Optional: Slack expires a session that sits unused. If you use slkx only now
+and then, leave a keepalive running in the background (details in [Keeping the session alive](#keeping-the-session-alive)):
 
 ```sh
 nohup slkx keepalive >/dev/null 2>&1 &   # reads #general hourly; --channel to change
@@ -282,18 +298,26 @@ run it from a launchd agent or a systemd user unit.
 - **Retries.** `slack::Client::call` detects 429 and throws with the
   `Retry-After` value but does not sleep. When you want backoff, that function
   is the only place to change.
-- **Credential storage.** Token and cookie sit in plaintext at 0600 (and in
-  your shell environment). Move to Keychain Services / libsecret / DPAPI before
+- **Credential storage.** Token and cookies sit in plaintext at 0600 (and in
+  your shell environment, if you export them). `~/.config/slkx/chrome-profile`
+  (0700) is a credential store too: while it is signed in, it can mint a fresh
+  session without asking. Move to Keychain Services / libsecret / DPAPI before
   anyone else installs this.
 - **Sessions rotate.** Logging out of Slack, or its periodic re-auth,
-  invalidates both values; calls then fail with `invalid_auth` and you re-copy
-  them. This is inherent to session credentials, not a bug to fix.
+  invalidates the session. One from `auth login` renews itself through Chrome
+  as long as slkx's Chrome profile stays signed in; values copied by hand have
+  to be copied again. This is inherent to session credentials, not a bug to fix.
+- **Renewal depends on Chrome.** It reloads Slack headless and waits up to 15s
+  for Chrome to renew the device-bound `dbd`. If Slack ever stops renewing it
+  that way, run `slkx auth login` again. Two slkx processes renewing at the
+  same moment cannot share the profile; the second one fails and its command
+  exits 3.
 - **Terms of service.** Browser session credentials are not an approved API
   path. This is your own session, and the same approach `slk` and
   `rneatherway/slack` take, but it carries some account risk.
-- **Enterprise Grid.** Calls go to `slack.com/api`. A grid workspace needs the
-  host from `auth.test`'s `url` field; `slack::kBase` is the only place to
-  change.
+- **Enterprise Grid.** A session from `auth login` calls its own workspace
+  host, grid included. Values copied by hand still go to `slack.com/api`, which
+  a grid workspace may refuse; `auth login` is the fix.
 - **`notifications` is N+1.** One `conversations.info` call per conversation,
   capped by `--max-conversations`. Slack has no endpoint that returns unreads
   directly, and `unread_count_display` is only populated for DMs.

@@ -46,6 +46,7 @@ add_executable(slkx
   src/resolver.cpp
   src/commands.cpp
   src/rtm.cpp
+  src/chrome.cpp
 )
 
 target_include_directories(slkx PRIVATE src)
@@ -60,11 +61,22 @@ endif()
 # Self-checks: assert-based mains, one per pure-logic header. -UNDEBUG because a
 # Release build defines NDEBUG, which compiles every assert away -- the binaries
 # would then print "all checks passed" whatever the code does.
-foreach(t IN ITEMS message_ref block_action rtm filename)
+foreach(t IN ITEMS message_ref block_action rtm filename chrome_login)
   add_executable(slkx_${t}_test tests/${t}_test.cpp)
   target_include_directories(slkx_${t}_test PRIVATE src)
   target_link_libraries(slkx_${t}_test PRIVATE nlohmann_json::nlohmann_json)
   target_compile_options(slkx_${t}_test PRIVATE -UNDEBUG -Wall -Wextra -Wpedantic)
 endforeach()
+
+# The real Client against a fake transport defined in the test itself.
+add_executable(slkx_slack_client_test tests/slack_client_test.cpp src/slack.cpp)
+target_include_directories(slkx_slack_client_test PRIVATE src)
+target_link_libraries(slkx_slack_client_test PRIVATE nlohmann_json::nlohmann_json)
+target_compile_options(slkx_slack_client_test PRIVATE -UNDEBUG -Wall -Wextra -Wpedantic)
+
+add_executable(slkx_config_test tests/config_test.cpp src/config.cpp)
+target_include_directories(slkx_config_test PRIVATE src)
+target_link_libraries(slkx_config_test PRIVATE nlohmann_json::nlohmann_json)
+target_compile_options(slkx_config_test PRIVATE -UNDEBUG -Wall -Wextra -Wpedantic)
 
 install(TARGETS slkx RUNTIME DESTINATION bin)
